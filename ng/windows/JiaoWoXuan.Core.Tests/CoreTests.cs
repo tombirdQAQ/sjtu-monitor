@@ -221,6 +221,12 @@ public sealed class ServiceIntegrationTests : IDisposable
             await OnUi(async () => { await store.ExitDemoAsync(); return true; });
             Assert.False(store.DemoMode);
             Assert.Equal("物理", store.Groups[0].Name);
+
+            // 旧后端迟到的 Terminated 不得让刚重启的后端失效。
+            await OnUi(() => { store.RestartBackend(); return Task.FromResult(true); });
+            await WaitUntil(() => store.Phase == BackendPhase.Ready);
+            await OnUi(async () => { await store.RunAsync("no-such-task"); return true; });
+            Assert.Contains("未知任务", store.Status);
         }
         finally
         {

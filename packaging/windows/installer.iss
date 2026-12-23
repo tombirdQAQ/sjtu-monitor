@@ -8,7 +8,7 @@
 ; 默认按当前用户安装(无需管理员),安装时也可选择为所有用户安装。
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 #ifndef Arch
   #define Arch "x64"

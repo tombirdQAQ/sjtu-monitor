@@ -156,12 +156,18 @@ public sealed class AppStore(Action<Action> dispatch, Func<BackendLaunch>? resol
         Status = "正在启动后端服务";
         try
         {
-            var launched = new BackendClient(resolveLaunch(), evt => dispatch(() => Handle(evt)));
-            launched.Start();
+            BackendClient? launched = null;
+            // 重启后,旧后端迟到的事件(尤其是 Terminated)不得作用到新后端上。
+            launched = new BackendClient(resolveLaunch(), evt => dispatch(() =>
+            {
+                if (ReferenceEquals(client, launched)) Handle(evt);
+            }));
             client = launched;
+            launched.Start();
         }
         catch (Exception ex)
         {
+            client = null;
             Fail(ex.Message);
         }
     }

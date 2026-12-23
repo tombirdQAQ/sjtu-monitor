@@ -46,12 +46,7 @@ public sealed partial class MainWindow : Window
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         SystemBackdrop = new MicaBackdrop();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1360, 880));
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.PreferredMinimumWidth = 1000;
-            presenter.PreferredMinimumHeight = 660;
-        }
+        ApplyInitialSize();
         UiSettings.ApplyTheme(Root);
         NativeTheme.ApplyMenuTheme(UiSettings.Theme);
         App.Breadcrumb("window: input");
@@ -74,6 +69,28 @@ public sealed partial class MainWindow : Window
         Render();
         Navigate(CorePage.Overview);
         App.Breadcrumb("window: ready");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    /// AppWindow 的尺寸是物理像素:按 DPI 换算,否则高分屏上窗口过窄、课程列表各列被挤没;同时不超出工作区。
+    void ApplyInitialSize()
+    {
+        var scale = Math.Max(1.0, GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0);
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        int Width(int value) => Math.Min((int)(value * scale), area.Width);
+        int Height(int value) => Math.Min((int)(value * scale), area.Height);
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth = Width(1000);
+            presenter.PreferredMinimumHeight = Height(660);
+        }
+        var (width, height) = (Width(1360), Height(880));
+        // 默认位置按原尺寸给出,放大后可能越过屏幕边缘,收回工作区内。
+        var x = Math.Clamp(AppWindow.Position.X, area.X, area.X + area.Width - width);
+        var y = Math.Clamp(AppWindow.Position.Y, area.Y, area.Y + area.Height - height);
+        AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, width, height));
     }
 
     static KeyboardAccelerator Accelerator(VirtualKey key, VirtualKeyModifiers modifiers, Action action)

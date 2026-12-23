@@ -68,6 +68,41 @@ class PartialCatalogTests(_IsolatedConfig):
         self.assertEqual(saved["user"]["xm"], "张三")
         self.assertEqual(saved["stale"], ["choosed", "pe", "user"])
 
+    def test_restore_only_matching_class_without_old_availability(self):
+        previous = {"courses": [{"endpoint": "zzxk", "kch_id": "K", "classes": [
+            {"jxb_id": "A", "sksj": "周一", "jsxx": "教师", "availability": "open"},
+            {"jxb_id": "B", "sksj": "周二"},
+        ]}]}
+        rows = [{"jxb_id": "A", "availability": "unknown"}, {"jxb_id": "B", "sksj": "周三"}]
+        other = {"jxb_id": "A"}
+        courses = [{"kch_id": "K", "classes": rows}, {"kch_id": "L", "classes": [other]}]
+        self.assertEqual(bootstrap._restore_missing_details(previous, courses), 1)
+        self.assertEqual(rows[0]["sksj"], "周一")
+        self.assertEqual(rows[0]["availability"], "unknown")
+        self.assertEqual(rows[1]["sksj"], "周三")
+        self.assertNotIn("sksj", other)
+
+    def test_list_only_refresh_does_not_claim_success_or_clear_details(self):
+        old = {"sksj": "周一", "jxbrl": 20}
+        config.SEAT_DETAILS_FILE.write_text(json.dumps({"classes": {"pe-1": old}}), "utf-8")
+        session = MagicMock()
+        session.post.return_value = _response(200, "application/json", '[{"jxb_id":"pe-1","yxzrs":5}]')
+        details = bootstrap.refresh_seat_details(session, ["pe-1"])
+        self.assertIn("仅获取到教学班列表", details["errors"]["pe-1"])
+        self.assertEqual(details["classes"]["pe-1"], old)
+
+    def test_adopt_site_term_does_not_copy_old_term_catalog(self):
+        site = {**SITE, "xkxqm": "12"}
+        with patch.object(bootstrap, "detect_site_term", return_value=(site, {}, {})), \
+             patch.object(bootstrap, "fetch_xsxx", return_value={}), \
+             patch.object(bootstrap, "fetch_zzxk_catalog", return_value=[]), \
+             patch.object(bootstrap, "fetch_pe_catalog", return_value=[]), \
+             patch.object(bootstrap, "fetch_choosed", return_value=[{"jxb_id": "new"}]), \
+             patch.object(zzxk, "fetch_choosed", return_value=[]):
+            catalog = bootstrap.run(MagicMock(), adopt_site_term=True)
+        self.assertEqual(config.ACTIVE_TERM, "2026-12")
+        self.assertEqual(catalog["courses"], [])
+
     def test_empty_response_counts_as_no_data(self):
         # 接口 200 但返回空列表，同样不能把已抓好的目录清成空。
         self.run_bootstrap(
@@ -134,6 +169,56 @@ class ZzxkFailureTests(unittest.TestCase):
         patcher = patch.object(zzxk.time, "sleep")
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_catalog_preserves_inline_and_merges_current_details(self):
+        session = MagicMock()
+        inline = {"jxb_id": "A", "kch_id": "K", "kch": "C", "jsxx": "教师",
+                  "sksj": "周一", "yxzrs": 0, "dzm": "A+B"}
+        response = _response(200, "application/json")
+        response.json.return_value = [
+            {"jxb_id": "B", "sksj": "周二"},
+            {"jxb_id": "A", "sksj": "", "jxbrl": 10, "jxdd": "东上院"},
+        ]
+        response.text = json.dumps(response.json.return_value)
+        session.post.return_value = response
+        source = dict.fromkeys(zzxk._JXB_KEYS, "")
+        source.update(xkkz_xh="tab-token", adzxk="1", kxqxsbj="0")
+        tab = {"kklxdm": "01", "label": "主修"}
+        with patch.object(zzxk, "fetch_index", return_value=({}, [tab])), \
+             patch.object(zzxk, "fetch_display_form", return_value={}), \
+             patch.object(zzxk, "_build_source", return_value=source), \
+             patch.object(zzxk, "fetch_part_display", side_effect=[[inline], []]):
+            row = bootstrap.fetch_zzxk_catalog(session)[0]["classes"][0]
+        payload = session.post.call_args.kwargs["data"]
+        self.assertEqual(payload["dzm"], "A%2BB")
+        for key in ("xkkz_xh", "adzxk", "kxqxsbj"):
+            self.assertEqual(payload[key], source[key])
+        self.assertEqual((row["jsxx"], row["sksj"], row["jxdd"]), ("教师", "周一", "东上院"))
+        self.assertEqual(row["availability"], "open")
+        self.assertNotIn("jxbrl", row)
+
+    def test_rejected_details_are_not_an_empty_course(self):
+        session = MagicMock()
+        session.post.return_value = _response(200, "application/json", '"0"')
+        with self.assertRaisesRegex(RuntimeError, "JS-1"):
+            zzxk.fetch_jxb_capacity(session, dict.fromkeys(zzxk._JXB_KEYS, ""), {"kch_id": "K"})
+        self.assertEqual(session.post.call_args.kwargs["data"]["dzm"], "")
+
+    def test_rejected_details_do_not_abort_seat_polling(self):
+        courses = {"C": {"endpoint": "zzxk", "kch_id": "K", "kklxdm": "01"}}
+        row = {"jxb_id": "A", "kch_id": "K", "kch": "C", "jxbxzrs": 3}
+        tab = {"kklxdm": "01", "label": "主修"}
+        with patch.object(zzxk, "fetch_index", return_value=({}, [tab])), \
+             patch.object(zzxk, "fetch_display_form", return_value={}), \
+             patch.object(zzxk, "_build_source", return_value={}), \
+             patch.object(zzxk, "sweep_category", return_value=[row]), \
+             patch.object(zzxk, "_load_capacity_cache", return_value={"A": {"jxbrl": 20}}), \
+             patch.object(zzxk, "fetch_jxb_capacity", side_effect=RuntimeError("JS-1")) as detail:
+            seats = zzxk.fetch_seats(MagicMock(), courses)
+            self.assertEqual((seats["A"]["jxbxzrs"], seats["A"]["jxbrl"]), (3, 20))
+            detail.side_effect = zzxk.SessionExpired("901")
+            with self.assertRaises(zzxk.SessionExpired):
+                zzxk.fetch_seats(MagicMock(), courses)
 
     def test_post_json_retries_once_then_succeeds(self):
         session = MagicMock()

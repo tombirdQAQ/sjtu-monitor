@@ -1,6 +1,6 @@
 [package]
 name = "sjtu-monitor-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "Tauri desktop shell for SJTU Monitor"
 authors = ["sj-tu.com"]
 edition = "2021"
