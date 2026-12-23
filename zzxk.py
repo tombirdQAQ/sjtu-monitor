@@ -28,6 +28,8 @@ import logging
 import re
 import time
 
+from urllib.parse import quote
+
 import requests
 
 import config
@@ -61,10 +63,10 @@ _PAGE_HEADERS = {
     "User-Agent": config.USER_AGENT,
 }
 
-# 浏览器实际发送的精确参数集(HAR_3 逐字段提取+联网实测)。多发参数会导致服务端报错。
+# 2026-12 课程页参数；列表和详情都需要当前页签的 xkkz_xh。
 # 不含分页(kspage/jspage)和每门课自带的(kch_id/cxbj/fxbj),那些单独补。
 _PART_KEYS = (
-    "rwlx", "xklc", "xkly", "bklx_id", "sfkkjyxdxnxq", "kzkcgs", "xqh_id", "jg_id",
+    "adzxk", "kxqxsbj", "rwlx", "xklc", "xkly", "bklx_id", "sfkkjyxdxnxq", "kzkcgs", "xqh_id", "jg_id",
     "njdm_id_1", "zyh_id_1", "gnjkxdnj", "zyh_id", "zyfx_id", "njdm_id", "bh_id",
     "bjgkczxbbjwcx", "xbm", "xslbdm", "mzm", "xz", "ccdm", "xsbj", "sfkknj",
     "sfkkzy", "kzybkxy", "sfznkx", "zdkxms", "sfkxq", "bhbcyxkjxb", "sfkcfx",
@@ -72,7 +74,7 @@ _PART_KEYS = (
     "xkxnm", "xkxqm", "kklxdm", "bbhzxjxb", "zxgbxkkg", "xkkz_id", "rlkz", "xkzgbj",
 )
 _JXB_KEYS = (
-    "rwlx", "xkly", "bklx_id", "sfkkjyxdxnxq", "kzkcgs", "xqh_id", "jg_id", "zyh_id",
+    "xkkz_xh", "adzxk", "kxqxsbj", "rwlx", "xkly", "bklx_id", "sfkkjyxdxnxq", "kzkcgs", "xqh_id", "jg_id", "zyh_id",
     "zyfx_id", "txbsfrl", "njdm_id", "bh_id", "xbm", "xslbdm", "mzm", "xz", "ccdm",
     "xsbj", "sfkknj", "gnjkxdnj", "sfkkzy", "kzybkxy", "sfznkx", "zdkxms", "sfkxq",
     "bhbcyxkjxb", "sfkcfx", "bbhzxjxb", "kkbk", "kkbkdj", "bklbkcj", "xkxnm", "xkxqm",
@@ -84,6 +86,7 @@ _JXB_KEYS = (
 # 避免 state.json / catalog.json 膨胀)。cxbj/fxbj/xxkbj 为选课与容量查询所需。
 _SEAT_FIELDS = (
     "jxb_id", "jxbmc", "kch", "kch_id", "kcmc", "kklxdm", "kzmc",
+    "dzm", "jsxx", "sksj", "jxdd", "kcxzmc",
     "yxzrs", "jxbxzrs", "jxbrl", "xf", "jxbxf", "cxbj", "fxbj", "xxkbj",
 )
 
@@ -214,7 +217,7 @@ def _post_json(
         if r.status_code in SESSION_STATUSES:
             # 重试也没用:这个 session 已经被顶掉,必须重新登录。
             raise SessionExpired(f"zzxk {label} {SESSION_HINT}: status={r.status_code}")
-        if "json" in ct:
+        if "json" in ct.lower():
             try:
                 return r.json()
             except ValueError as e:
@@ -254,13 +257,27 @@ def fetch_jxb_capacity(
     """查某门课的教学班详情(含 jxbrl 容量、do_jxb_id 选退令牌、教师/时间/地点)。"""
     payload = {
         **_pick(source, _JXB_KEYS, "JxbWithKch"),
+        # 网站先对组名调用 encodeURIComponent，再整体表单编码。
+        "dzm": quote(str(course_row.get("dzm") or ""), safe="~()*!.'"),
         "kch_id": course_row.get("kch_id", ""),
         "cxbj": course_row.get("cxbj", "0"),
         "fxbj": course_row.get("fxbj", "0"),
     }
     data = _post_json(session, JXB_WITH_KCH_URL, payload, what="JxbWithKch",
                       target=f"kch={course_row.get('kch')}")
-    return data if isinstance(data, list) else []
+    if data == "0" or data == 0:
+        raise RuntimeError("教务网站拒绝教学班详情请求 (JxbWithKch JS-1)，请重新获取课程目录")
+    if not isinstance(data, list):
+        if data is not None:
+            log.warning("JxbWithKch 详情格式异常: kch=%s 类型=%s",
+                        course_row.get("kch"), type(data).__name__)
+        return []
+    return [row for row in data if isinstance(row, dict) and row.get("jxb_id")]
+
+
+def _detail_fields(row: dict) -> dict:
+    return {key: row[key] for key in _DETAIL_CACHE_FIELDS
+            if row.get(key) is not None and str(row[key]).strip()}
 
 
 def sweep_category(
@@ -330,16 +347,18 @@ def fetch_full_catalog(
             no_detail: list[str] = []
             for kch_id, crows in by_kch_id.items():
                 details = fetch_jxb_capacity(session, source, crows[0])
-                if not details:
-                    no_detail.append(str(crows[0].get("kch") or kch_id))
                 time.sleep(sleep)
-                detail_by_id = {d.get("jxb_id"): d for d in details}
+                detail_by_id = {d["jxb_id"]: d for d in details}
                 for r in crows:
-                    d = detail_by_id.get(r.get("jxb_id"))
-                    if d:
-                        for key in ("jxbrl", "jsxx", "sksj", "jxdd"):
-                            if d.get(key) is not None:
-                                r[key] = d[key]
+                    d = detail_by_id.get(r["jxb_id"], {})
+                    r.update(_detail_fields(d))
+                    if d.get("kcxzmc"):
+                        r["kcxzmc"] = d["kcxzmc"]
+                if any(not _detail_fields(r) for r in crows):
+                    no_detail.append(str(crows[0].get("kch") or kch_id))
+                    if details and not any(r["jxb_id"] in detail_by_id for r in crows):
+                        log.warning("JxbWithKch 教学班 ID 均不匹配: kch=%s, 目录 %d 行, 详情 %d 行",
+                                    crows[0].get("kch"), len(crows), len(details))
             if no_detail:
                 # 缺容量/上课时间的课在 GUI 里空位显示"未知",冲突判断也会按"时间未知"
                 # 处理(不会被自动选中),所以这里汇总一条,方便重跑一次全量目录。
@@ -399,9 +418,9 @@ def _save_capacity_cache(cache: dict) -> None:
 
 
 def _cache_needs_refresh(jxb_id: str, cache: dict) -> bool:
-    """该 jxb_id 是否需要重新查 JxbWithKch —— 缺失,或缺 sksj(旧格式迁移场景)。"""
+    """该 jxb_id 是否需要重新查 JxbWithKch —— 缺失,或缺时间或容量。"""
     cached = cache.get(jxb_id)
-    return not cached or cached.get("sksj") is None
+    return not cached or not cached.get("sksj") or cached.get("jxbrl") is None
 
 
 def fetch_seats(
@@ -455,7 +474,14 @@ def fetch_seats(
             if not need:
                 continue
             time.sleep(sleep)
-            details = fetch_jxb_capacity(session, source, course_row)
+            try:
+                details = fetch_jxb_capacity(session, source, course_row)
+            except SessionExpired:
+                raise
+            except RuntimeError as e:
+                # 单门课详情被拒不能拖垮整轮监控:已选人数已经拿到,容量沿用缓存。
+                log.warning("zzxk 课程 %s: %s", course_row.get("kch") or kch_id, e)
+                details = []
             if not details:
                 log.warning("zzxk 课程 %s 本轮没取到容量/时间,沿用缓存(缓存也没有时空位判断为未知)",
                             course_row.get("kch") or kch_id)
@@ -463,9 +489,9 @@ def fetch_seats(
                 jxb_id = d.get("jxb_id")
                 if not jxb_id:
                     continue
-                entry = {k: d[k] for k in _DETAIL_CACHE_FIELDS if d.get(k) is not None}
+                entry = _detail_fields(d)
                 if entry:
-                    cache[jxb_id] = entry
+                    cache.setdefault(jxb_id, {}).update(entry)
                     cache_dirty = True
 
     for jxb_id, row in out.items():
@@ -473,7 +499,7 @@ def fetch_seats(
         if not cached:
             continue
         for key, value in cached.items():
-            if row.get(key) is None and value is not None:
+            if row.get(key) in (None, "") and value is not None:
                 row[key] = value
     if cache_dirty:
         _save_capacity_cache(cache)

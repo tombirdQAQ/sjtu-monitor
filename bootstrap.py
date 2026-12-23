@@ -385,6 +385,31 @@ def _previous_courses(previous: dict, source: str) -> list[dict]:
     ]
 
 
+def _restore_missing_details(previous: dict, courses: list[dict]) -> int:
+    """同学期、同课程、同教学班完全缺失排课信息时保留上次展示值。"""
+    fields = ("jsxx", "sksj", "jxdd")
+    old = {
+        (course["kch_id"], row["jxb_id"]): row
+        for course in _previous_courses(previous, "zzxk") if course.get("kch_id")
+        for row in course.get("classes", []) if row.get("jxb_id")
+    }
+    restored = missing = 0
+    for course in courses:
+        for row in course.get("classes", []):
+            if any(row.get(key) for key in fields):
+                continue
+            missing += 1
+            prior = old.get((course.get("kch_id"), row.get("jxb_id")), {})
+            values = {key: prior[key] for key in fields if prior.get(key)}
+            if values:
+                row.update(values)
+                restored += 1
+    if missing:
+        log.warning("[目录] %d 个教学班未返回教师、时间和地点，%d 个沿用上次详情，%d 个仍未知",
+                    missing, restored, missing - restored)
+    return restored
+
+
 def _save_catalog(catalog: dict) -> None:
     tmp = config.CATALOG_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), "utf-8")
@@ -434,13 +459,14 @@ def run(
     单个来源失败或返回空时,沿用上一次 catalog.json 里该来源的数据,绝不用残缺结果
     覆盖已经抓好的目录/已选/用户信息(整轮一无所获才报错退出,由 GUI 弹窗提示)。
     """
-    previous = _load_catalog()
     stale: list[str] = []
     session_lost = False
     xsxx: dict = {}
     site, _zzxk_hidden, page_hidden = detect_site_term(session)
     config.record_site_term(site)
     check_site_term(site, adopt_site_term=adopt_site_term)
+    # 采用网站学期后再读取对应目录，避免跨学期回填。
+    previous = _load_catalog()
     term_hint: tuple[str, str] | None = (site["xkxnm"], site["xkxqm"])
     page_params = _page_params_from_hidden(page_hidden) if page_hidden else {}
     try:
@@ -470,6 +496,8 @@ def run(
             except Exception as e:
                 log.warning("%s抓取失败(不阻断): %s", label, e)
         if fetched:
+            if source == "zzxk" and _restore_missing_details(previous, fetched):
+                stale.append("zzxk_details")
             courses += fetched
             fresh_courses += len(fetched)
             continue
@@ -643,15 +671,19 @@ def refresh_seat_details(
     now = datetime.now().isoformat(timespec="seconds")
     for jxb_id in wanted:
         row = fetched.get(jxb_id)
+        if row and not any(row.get(k) not in (None, "") for k in ("jxbrl", "sksj", "jxdd", "jsxx")):
+            details["errors"][jxb_id] = "仅获取到教学班列表，缺少容量及排课详情"
+            continue
         if row:
+            prior = details["classes"].get(jxb_id, {})
             details["classes"][jxb_id] = {
                 "jxbxzrs": row.get("jxbxzrs", row.get("yxzrs")),
                 "jxbrl": row.get("jxbrl"),
                 # sksj(上课时间) 用于 GUI 跨方案组时间冲突校验;pe 课程原始响应自带,
                 # zzxk 课程由 zzxk.fetch_seats 从教学班详情缓存回填。
-                "sksj": row.get("sksj"),
-                "jxdd": row.get("jxdd"),
-                "jsxx": row.get("jsxx"),
+                "sksj": row.get("sksj") or prior.get("sksj"),
+                "jxdd": row.get("jxdd") or prior.get("jxdd"),
+                "jsxx": row.get("jsxx") or prior.get("jsxx"),
                 "availability": availability_from_row(row),
                 "updated_at": now,
             }
